@@ -67,11 +67,7 @@
                                             },
                                             {
                                                 "action":  "delete",
-                                                "path":  "{pluginsDir}/SYNC_DrawMarker/THIRD_PARTY_NOTICES.md"
-                                            },
-                                            {
-                                                "action":  "delete",
-                                                "path":  "{pluginsDir}/SYNC_DrawMarker/ThirdParty/LICENSE.AviUtl2-SDK.txt"
+                                                "path":  "{pluginsDir}/SYNC_DrawMarker/COMPONENT_NOTICES.md"
                                             }
                                         ]
                       },

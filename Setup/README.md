@@ -11,6 +11,6 @@
 Setup\make_release_zip.bat -ReleaseDirectory "D:\Release\SYNC_DrawMarker" -XxhsumPath "D:\Tools\xxhsum.exe"
 ```
 
-ZIP の `SYNC_DrawMarker/` フォルダに、本体 AUX2、README、GPL ライセンス、第三者ライセンスの一覧、AviUtl2 SDK のライセンスが入ります。手動で導入する場合は、このフォルダを AviUtl2 の `Plugin` フォルダへ配置します。
+ZIP の `SYNC_DrawMarker/` フォルダに、本体 AUX2、README、GPL ライセンス、共通基盤の由来が入ります。手動で導入する場合は、このフォルダを AviUtl2 の `Plugin` フォルダへ配置します。
 
 初版のタグは `v1.0.0` です。公開日が変わる場合は、配布前にカタログの `release_date` を更新してください。
