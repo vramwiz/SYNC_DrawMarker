@@ -15,7 +15,7 @@ type
   TMarkerPath = record
     Style: TStrokeStyle;
     Points: TArray<TPathPoint>;
-    Start, Duration: Double;
+    Start, Duration, WaitBeforeFactor: Double;
   end;
 
   TMarkerPaths = TArray<TMarkerPath>;
@@ -26,6 +26,7 @@ procedure MoveHandle(var Anchor: TCurveAnchor; Incoming: Boolean; const Position
 procedure SplitCurve(var Anchors: TArray<TCurveAnchor>; Segment: Integer; Parameter: Single);
 function BuildPath(const Stroke: TMarkerStroke; CanvasWidth: Integer): TMarkerPath;
 function BuildPaths(const Doc: TMarkerDocument): TMarkerPaths;
+function MarkerInkTime(const Paths: TMarkerPaths; ObjectTime, Speed, WaitSeconds: Double): Double;
 function HitPath(const Path: TMarkerPath; const P: TPointF; ScaleX, ScaleY: Single;
   var Limit: Single; out Segment: Integer; out Parameter: Single): Boolean;
 function Magnitude(const P: TPointF): Single;
@@ -199,15 +200,47 @@ begin
 end;
 
 function BuildPaths(const Doc: TMarkerDocument): TMarkerPaths;
-var I: Integer; Start: Double;
+var I: Integer; Start, WaitDistance: Double; PreviousEnd: TPointF; HasPrevious: Boolean;
 begin
   SetLength(Result, Length(Doc.Strokes));
   Start := 0;
+  WaitDistance := Max(1, Doc.Width) * 0.2;
+  PreviousEnd := TPointF.Zero;
+  HasPrevious := False;
   for I := 0 to High(Result) do
   begin
     Result[I] := BuildPath(Doc.Strokes[I], Doc.Width);
     Result[I].Start := Start;
     Start := Start + Result[I].Duration;
+    if Length(Result[I].Points) = 0 then Continue;
+    if HasPrevious then
+      Result[I].WaitBeforeFactor := Min(1.0,
+        Magnitude(Result[I].Points[0].Position - PreviousEnd) / WaitDistance);
+    PreviousEnd := Result[I].Points[High(Result[I].Points)].Position;
+    HasPrevious := True;
+  end;
+end;
+
+function MarkerInkTime(const Paths: TMarkerPaths; ObjectTime, Speed, WaitSeconds: Double): Double;
+var Path: TMarkerPath; SpeedScale, TotalWait, DrawStart, InkEnd: Double;
+begin
+  if Length(Paths) = 0 then Exit(0);
+  Path := Paths[High(Paths)];
+  Result := Path.Start + Path.Duration;
+  if (WaitSeconds = 0) or (Length(Paths) = 1) then Exit(Min(ObjectTime * Speed / 100, Result));
+
+  SpeedScale := Speed / 100;
+  TotalWait := 0;
+  for Path in Paths do
+  begin
+    // 待ちはオブジェクトの時刻に加算し、線を描く時間だけ速度で変換する。
+    TotalWait := TotalWait + Path.WaitBeforeFactor * WaitSeconds;
+    DrawStart := Path.Start / SpeedScale + TotalWait;
+    if ObjectTime <= DrawStart then Exit(Path.Start);
+
+    InkEnd := Path.Start + Path.Duration;
+    if ObjectTime < InkEnd / SpeedScale + TotalWait then
+      Exit(Min(InkEnd, Path.Start + (ObjectTime - DrawStart) * SpeedScale));
   end;
 end;
 

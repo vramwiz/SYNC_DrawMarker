@@ -12,13 +12,18 @@ uses
   DrawMarker_Capture in 'Source\Plugin\Filter\DrawMarker_Capture.pas',
   DrawMarker_Model in 'Source\Common\DrawMarker_Model.pas',
   DrawMarker_Curves in 'Source\Common\DrawMarker_Curves.pas',
+  DrawMarker_Decorations in 'Source\Common\DrawMarker_Decorations.pas',
   DrawMarker_Renderer in 'Source\Common\DrawMarker_Renderer.pas',
   HorizontalTrackBarRenderer in 'Source\Lib\HorizontalTrackBar\HorizontalTrackBarRenderer.pas',
   HorizontalTrackBarControl in 'Source\Lib\HorizontalTrackBar\HorizontalTrackBarControl.pas',
   ColorPickerColorMath in 'Source\Lib\ColorPicker\ColorPickerColorMath.pas',
   ColorPickerHueBar in 'Source\Lib\ColorPicker\ColorPickerHueBar.pas',
   ColorPickerSVArea in 'Source\Lib\ColorPicker\ColorPickerSVArea.pas',
+  SYNC_Lyrics_ToolbarButtons in 'Source\Lib\SYNC_Lyrics_ToolbarButtons.pas',
+  SYNC_Lyrics_ContrastGuides in 'Source\Lib\SYNC_Lyrics_ContrastGuides.pas',
   MapRakuColorCode in 'Source\UI\MapRakuColorCode.pas',
+  DrawMarker_EmbeddedColorPicker in 'Source\UI\DrawMarker_EmbeddedColorPicker.pas',
+  DrawMarker_DecorationOverlay in 'Source\UI\DrawMarker_DecorationOverlay.pas',
   DrawMarker_Editor in 'Source\UI\DrawMarker_Editor.pas',
   SYNC_DrawMarker_FilterPlugin in 'Source\Plugin\Filter\SYNC_DrawMarker_FilterPlugin.pas';
 

@@ -15,9 +15,10 @@ procedure OpenMarkerEditor(OwnerWindow: HWND; const Document: TMarkerDocument;
 
 implementation
 
-uses System.SysUtils, System.Math, System.UITypes, Vcl.Buttons, Vcl.Dialogs, Vcl.Menus,
+uses System.SysUtils, System.Math, System.UITypes, Vcl.Buttons, Vcl.Menus,
   Vcl.Themes, Vcl.Styles, AviUtl2FilterTypes, HorizontalTrackBarControl,
-  ColorPickerHueBar, ColorPickerSVArea, ColorPickerColorMath, MapRakuColorCode;
+  MapRakuColorCode, DrawMarker_EmbeddedColorPicker, DrawMarker_DecorationOverlay,
+  SYNC_Lyrics_ToolbarButtons;
 
 const
   MarkerStyleName = 'Windows Modern Dark';
@@ -25,6 +26,7 @@ const
   CanvasColor = TColor($001A1817);
   TextColor = TColor($00ECEBE8);
   ToolbarHeight = 46;
+  MaxEditorStrokeWidth = 64;
 
 type
   TMarkerEditor = class;
@@ -39,6 +41,7 @@ type
   TDragPart = (dpNone, dpStroke, dpVertex, dpIncoming, dpOutgoing, dpMarquee);
   TMarkerTool = (mtSelect, mtContinuous, mtFreehand);
   TStyleField = (sfPen, sfWidth, sfTransparency, sfTip, sfRotation, sfColor);
+  TMarkerColorTarget = (ctInk, ctOutline, ctShadow);
   TChromePanelClass = class of TPanel;
 
   TMarkerToolButton = class(TSpeedButton)
@@ -59,19 +62,21 @@ type
     FSettings: array[0..3] of TSetting;
     FCount: Integer;
     FArranging: Boolean;
+    FDecorationToolbar: TSyncLyricsToolbarButtons;
   protected
     procedure AlignControls(AControl: TControl; var Rect: TRect); override;
     procedure ChangeScale(M, D: Integer; isDpiChange: Boolean); override;
   public
     procedure AddSetting(const Caption: string; Control: TControl; MinWidth, PreferredWidth: Integer;
       Readout: TLabel = nil);
+    procedure AddDecorationToolbar(Control: TSyncLyricsToolbarButtons);
   end;
 
   TMarkerColorDock = class(TPanel)
   private
     FTitle, FTransparencyTitle, FTransparencyValue: TLabel;
-    FHue: TColorPickerHueBar;
-    FArea: TColorPickerSVArea;
+    FTargets: TSyncLyricsToolbarButtons;
+    FPicker: TDisplaySettingsEmbeddedColorPicker;
     FSample: TShape;
     FCode: TEdit;
     FTransparency: THorizontalTrackBarControl;
@@ -84,7 +89,9 @@ type
   TMarkerEditor = class(TForm)
   private
     FOwnerWindow: HWND;
-    FClosingJSON: string;
+    FClosing: Boolean;
+    FCaptureTimer: TTimer;
+    FReleasedCapture: HWND;
     FView: TMarkerCanvas;
     FContent: TRect;
     FBackground: TMarkerCapture;
@@ -110,6 +117,7 @@ type
     FStrokeSamples: TList<TPenSample>;
     FMouseDrawing: Boolean;
     FPenID, FStrokeStart: Cardinal;
+    FPenHasPressure: Boolean;
     FHover: TPointF;
     FHovering: Boolean;
     FSync: Boolean;
@@ -119,6 +127,13 @@ type
     FSize, FRotation: THorizontalTrackBarControl;
     FSizeValue, FRotationValue: TLabel;
     FColorDock: TMarkerColorDock;
+    FColorTarget: TMarkerColorTarget;
+    FOutlineButton, FShadowButton: TSyncLyricsToolbarButton;
+    FDecorationDrag: TDecorationDragMode;
+    FDecorationPointerID: Cardinal;
+    FDecorationOrigin: TPoint;
+    FDecorationDragScale: Double;
+    FDecorationBefore: TMarkerDecoration;
     FStyleGesture: TControl;
     FRecordedStyleGesture: Boolean;
     FStatus: TLabel;
@@ -132,7 +147,9 @@ type
     procedure CurveClick(const P: TPoint);
     procedure CurveHover(const P: TPoint);
     procedure FinishCurve;
-    procedure AddFreehandSample(const P: TPoint; Timestamp: Cardinal; Pressure: Single);
+    procedure AddFreehandSample(const P: TPoint; Timestamp: Cardinal; Pressure: Single;
+      HasPressure: Boolean = True);
+    procedure TaperPenLift;
     procedure FinishFreehand(Cancel: Boolean);
     procedure SelectTool(Sender: TObject);
     procedure SetSelection(const Indices: TArray<Integer>);
@@ -146,9 +163,17 @@ type
     function InsertVertex(Segment: Integer; Parameter: Single): Boolean;
     procedure ShowSelectionMenu(const Position: TPoint; Segment: Integer; Parameter: Single);
     procedure ColorChange(Sender: TObject);
+    procedure ColorTargetClick(Sender: TObject; Button: TSyncLyricsToolbarButton);
     procedure ColorCodeExit(Sender: TObject);
     procedure ColorCodeKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
-    procedure SyncColor(Color: Cardinal);
+    procedure SyncColor;
+    procedure ApplyColor(Color: TColor; Sender: TObject);
+    procedure DecorationClick(Sender: TObject; Button: TSyncLyricsToolbarButton);
+    procedure ApplyDecoration(const Decoration: TMarkerDecoration; Sender: TObject);
+    function DecorationOverlay: TMarkerDecorationOverlay;
+    function BeginDecorationDrag(const P: TPoint; PointerID: Cardinal): Boolean;
+    procedure MoveDecorationDrag(const P: TPoint);
+    procedure EndDecorationDrag(Cancel: Boolean);
     procedure PenChange(Sender: TObject);
     procedure StyleChange(Sender: TObject);
     function CurrentStyle: TStrokeStyle;
@@ -157,7 +182,12 @@ type
       Shift: TShiftState; X, Y: Integer);
     procedure StyleMouseUp(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
-    procedure EditorClose(Sender: TObject; var Action: TCloseAction);
+    procedure CloseEditor(Sender: TObject; var CanClose: Boolean);
+    function FinishEditing: string;
+    function EditorCapture: HWND;
+    procedure ReleaseEditorCapture(CaptureWindow: HWND);
+    procedure CheckMouseCapture(Sender: TObject);
+    procedure WMSysCommand(var Message: TWMSysCommand); message WM_SYSCOMMAND;
     procedure EditorKey(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure ViewDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
     procedure ViewMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
@@ -186,14 +216,20 @@ begin
   Result := (NativeUInt(GetMessageExtraInfo) and $FFFFFF00) = $FF515700;
 end;
 
+function PrimaryMouseButtonDown: Boolean;
+begin
+  if GetSystemMetrics(SM_SWAPBUTTON) <> 0 then Result := GetAsyncKeyState(VK_RBUTTON) < 0
+  else Result := GetAsyncKeyState(VK_LBUTTON) < 0;
+end;
+
 procedure TMarkerCanvas.Paint;
 begin
-  if FEditor <> nil then FEditor.DrawView;
+  if (FEditor <> nil) and not FEditor.FClosing then FEditor.DrawView;
 end;
 
 procedure TMarkerCanvas.WndProc(var Message: TMessage);
 begin
-  if FEditor <> nil then
+  if (FEditor <> nil) and not FEditor.FClosing then
     case Message.Msg of
       WM_LBUTTONUP:
         begin
@@ -207,9 +243,10 @@ begin
           Message.Result := 0;
           Exit;
         end;
-      WM_CAPTURECHANGED:
+      WM_CANCELMODE, WM_CAPTURECHANGED:
         begin
           FEditor.EndDrag(True);
+          if FEditor.FDecorationPointerID = 0 then FEditor.EndDecorationDrag(True);
           if FEditor.FMouseDrawing then FEditor.FinishFreehand(True);
         end;
       CM_MOUSELEAVE:
@@ -297,10 +334,18 @@ begin
   Realign;
 end;
 
+procedure TMarkerToolbar.AddDecorationToolbar(Control: TSyncLyricsToolbarButtons);
+begin
+  FDecorationToolbar := Control;
+  Control.Parent := Self;
+  Realign;
+end;
+
 procedure TMarkerToolbar.AlignControls(AControl: TControl; var Rect: TRect);
 var
   I, X, Inset, Gap, LabelGap, ValueWidth, BaseWidth, FlexWidth, Extra, Width, Height: Integer;
-  Compact: Boolean;
+  RowHeight, DecorationWidth, DecorationHeight, ToolbarHeightAtDPI: Integer;
+  Compact, WrapDecoration: Boolean;
   Setting: TSetting;
 begin
   if FArranging or (csDestroying in ComponentState) then Exit;
@@ -333,6 +378,14 @@ begin
       if Setting.Title.Visible then Inc(BaseWidth, Setting.Title.Width + LabelGap);
       if Setting.Readout <> nil then Inc(BaseWidth, ScaleValue(4) + ValueWidth);
     end;
+    RowHeight := ScaleValue(ToolbarHeight);
+    ToolbarHeightAtDPI := RowHeight;
+    DecorationWidth := ScaleValue(60);
+    DecorationHeight := ScaleValue(36);
+    WrapDecoration := (FDecorationToolbar <> nil) and (BaseWidth + Gap + DecorationWidth > ClientWidth);
+    if WrapDecoration then Inc(ToolbarHeightAtDPI, DecorationHeight)
+    else if FDecorationToolbar <> nil then Inc(BaseWidth, Gap + DecorationWidth);
+    if Self.Height <> ToolbarHeightAtDPI then Self.Height := ToolbarHeightAtDPI;
     Extra := EnsureRange(ClientWidth - BaseWidth, 0, FlexWidth);
     X := Inset;
     for I := 0 to FCount - 1 do
@@ -340,7 +393,7 @@ begin
       Setting := FSettings[I];
       if Setting.Title.Visible then
       begin
-        Setting.Title.SetBounds(X, (ClientHeight - Setting.Title.Height) div 2,
+        Setting.Title.SetBounds(X, (RowHeight - Setting.Title.Height) div 2,
           Setting.Title.Width, Setting.Title.Height);
         Inc(X, Setting.Title.Width + LabelGap);
       end;
@@ -349,15 +402,24 @@ begin
         Inc(Width, Extra * (ScaleValue(Setting.PreferredWidth) - Width) div FlexWidth);
       Height := ScaleValue(32);
       if Setting.Control is TComboBox then Height := Setting.Control.Height;
-      Setting.Control.SetBounds(X, (ClientHeight - Height) div 2, Width, Height);
+      Setting.Control.SetBounds(X, (RowHeight - Height) div 2, Width, Height);
       Inc(X, Width);
       if Setting.Readout <> nil then
       begin
         Inc(X, ScaleValue(4));
-        Setting.Readout.SetBounds(X, 0, ValueWidth, ClientHeight);
+        Setting.Readout.SetBounds(X, 0, ValueWidth, RowHeight);
         Inc(X, ValueWidth);
       end;
       Inc(X, Gap);
+    end;
+    if FDecorationToolbar <> nil then
+    begin
+      Height := ScaleValue(28);
+      FDecorationToolbar.ButtonExtent := Height;
+      if WrapDecoration then
+        FDecorationToolbar.SetBounds(Inset, RowHeight, DecorationWidth, Height)
+      else
+        FDecorationToolbar.SetBounds(X, (RowHeight - Height) div 2, DecorationWidth, Height);
     end;
   finally
     FArranging := False;
@@ -367,7 +429,7 @@ end;
 procedure TMarkerToolbar.ChangeScale(M, D: Integer; isDpiChange: Boolean);
 begin
   inherited;
-  if isDpiChange then Height := MulDiv(ToolbarHeight, M, 96);
+  if isDpiChange then Realign;
 end;
 
 function CreateMarkerSlider(Owner: TComponent; Min, Max: Integer): THorizontalTrackBarControl;
@@ -382,6 +444,11 @@ begin
 end;
 
 constructor TMarkerColorDock.Create(AOwner: TComponent);
+const
+  TargetHints: array[TMarkerColorTarget] of string = ('線の色', '縁取りの色', '影の色');
+  TargetGlyphs: array[TMarkerColorTarget] of TSyncLyricsToolbarGlyph =
+    (tbgFillColor, tbgOutlineColor, tbgShadowColor);
+var Target: TMarkerColorTarget;
 begin
   inherited;
   Width := 188;
@@ -394,10 +461,14 @@ begin
   FTitle.Parent := Self;
   FTitle.Caption := '色';
   FTitle.StyleElements := FTitle.StyleElements - [seFont];
-  FHue := TColorPickerHueBar.Create(Self);
-  FHue.Parent := Self;
-  FArea := TColorPickerSVArea.Create(Self);
-  FArea.Parent := Self;
+  FTargets := TSyncLyricsToolbarButtons.Create(Self);
+  FTargets.Parent := Self;
+  FTargets.Color := Color;
+  FTargets.ParentBackground := False;
+  FTargets.SeparatorExtent := 0;
+  for Target := Low(TMarkerColorTarget) to High(TMarkerColorTarget) do
+    FTargets.AddToggleButton(TargetHints[Target], TargetGlyphs[Target], Ord(Target)).HasAccentColor := True;
+  FPicker := TDisplaySettingsEmbeddedColorPicker.Create(Self);
   FSample := TShape.Create(Self);
   FSample.Parent := Self;
   FSample.Pen.Color := TColor($00605B56);
@@ -424,26 +495,27 @@ end;
 
 procedure TMarkerColorDock.AlignControls(AControl: TControl; var Rect: TRect);
 var
-  Inset, Gap, HueWidth, CodeHeight, PickerTop, CodeTop, AvailableWidth, Side: Integer;
-  TransparencyTop, LabelHeight, SliderHeight, ValueWidth: Integer;
+  Inset, Gap, CodeHeight, PickerTop, CodeTop, AvailableWidth, Side: Integer;
+  TransparencyTop, LabelHeight, SliderHeight, ValueWidth, ButtonHeight: Integer;
 begin
   inherited;
   if (FTransparency = nil) or (csDestroying in ComponentState) then Exit;
   Inset := ScaleValue(12);
   Gap := ScaleValue(8);
-  HueWidth := ScaleValue(16);
   CodeHeight := ScaleValue(28);
   LabelHeight := Max(ScaleValue(20), FTransparencyTitle.Height);
   SliderHeight := ScaleValue(28);
+  ButtonHeight := ScaleValue(28);
   ValueWidth := ScaleValue(44);
   AvailableWidth := ClientWidth - 2 * Inset;
   FTitle.Left := Inset;
   FTitle.Top := Gap;
-  PickerTop := FTitle.Top + FTitle.Height + Gap;
-  Side := Max(1, Min(AvailableWidth - HueWidth - Gap,
+  FTargets.ButtonExtent := ButtonHeight;
+  FTargets.SetBounds(Inset, FTitle.Top + FTitle.Height + Gap, AvailableWidth, ButtonHeight);
+  PickerTop := FTargets.Top + FTargets.Height + Gap;
+  Side := Max(1, Min(AvailableWidth - ScaleValue(24),
     ClientHeight - PickerTop - CodeHeight - LabelHeight - SliderHeight - 4 * Gap));
-  FArea.SetBounds(Inset, PickerTop, Side, Side);
-  FHue.SetBounds(Inset + Side + Gap, PickerTop, HueWidth, Side);
+  FPicker.SetBounds(Inset, PickerTop, AvailableWidth, Side);
   CodeTop := PickerTop + Side + Gap;
   FSample.SetBounds(Inset, CodeTop, CodeHeight, CodeHeight);
   FCode.SetBounds(Inset + CodeHeight + Gap, CodeTop,
@@ -460,6 +532,7 @@ constructor TMarkerEditor.CreateEditor(OwnerWindow: HWND; const Document: TMarke
 var
   Palette, Footer: TPanel;
   Settings: TMarkerToolbar;
+  DecorationToolbar: TSyncLyricsToolbarButtons;
   MainMenu: TMainMenu;
   EditMenu: TMenuItem;
   Kind: TPenKind;
@@ -537,9 +610,9 @@ begin
   FStrokeSamples := TList<TPenSample>.Create;
   FSelected := -1;
   FVertex := -1;
-  FTool := mtSelect;
+  FTool := mtFreehand;
   FStyle := DefaultStyle(pkNormal);
-  FStyle.Width := EnsureRange(Round(FStyle.Width * FDoc.Width / 1920), 2, 512);
+  FStyle.Width := EnsureRange(Round(FStyle.Width * FDoc.Width / 1920), 2, MaxEditorStrokeWidth);
   Caption := '手描きマーカー';
   StyleName := MarkerStyleName;
   Color := ChromeColor;
@@ -555,7 +628,7 @@ begin
   Constraints.MinHeight := 408;
   KeyPreview := True;
   OnKeyDown := EditorKey;
-  OnClose := EditorClose;
+  OnCloseQuery := CloseEditor;
   DoubleBuffered := True;
 
   MainMenu := TMainMenu.Create(Self);
@@ -575,7 +648,7 @@ begin
   Settings.AddSetting('ペン', FPenPicker, 84, 112);
   for Kind := Low(TPenKind) to High(TPenKind) do FPenPicker.Items.Add(PenNames[Kind]);
   FPenPicker.OnChange := PenChange;
-  FSize := Slider('太さ', 1, 512, FSizeValue, 116);
+  FSize := Slider('太さ', 1, MaxEditorStrokeWidth, FSizeValue, 116);
   FTipPicker := TComboBox.Create(Self);
   FTipPicker.Name := 'TipPicker';
   FTipPicker.Style := csDropDownList;
@@ -585,6 +658,14 @@ begin
   FRotation := Slider('回転', 0, 359, FRotationValue, 92);
   FRotation.Name := 'TipRotation';
   FRotation.LargeChange := 15;
+
+  DecorationToolbar := TSyncLyricsToolbarButtons.Create(Self);
+  DecorationToolbar.Color := ChromeColor;
+  DecorationToolbar.ParentBackground := False;
+  DecorationToolbar.OnButtonExecute := DecorationClick;
+  FOutlineButton := DecorationToolbar.AddToggleButton('縁取りの有効／無効', tbgOutline);
+  FShadowButton := DecorationToolbar.AddToggleButton('影の有効／無効', tbgShadow);
+  Settings.AddDecorationToolbar(DecorationToolbar);
 
   Footer := ChromePanel(Self, alBottom);
   Footer.Height := 36;
@@ -606,12 +687,12 @@ begin
   FColorDock := TMarkerColorDock.Create(Self);
   FColorDock.Parent := Self;
   FColorDock.Align := alRight;
-  FColorDock.FHue.OnChange := ColorChange;
-  FColorDock.FHue.OnMouseDown := StyleMouseDown;
-  FColorDock.FHue.OnMouseUp := StyleMouseUp;
-  FColorDock.FArea.OnChange := ColorChange;
-  FColorDock.FArea.OnMouseDown := StyleMouseDown;
-  FColorDock.FArea.OnMouseUp := StyleMouseUp;
+  FColorDock.FTargets.OnButtonExecute := ColorTargetClick;
+  FColorDock.FPicker.OnChange := ColorChange;
+  FColorDock.FPicker.HueBar.OnMouseDown := StyleMouseDown;
+  FColorDock.FPicker.HueBar.OnMouseUp := StyleMouseUp;
+  FColorDock.FPicker.SVArea.OnMouseDown := StyleMouseDown;
+  FColorDock.FPicker.SVArea.OnMouseUp := StyleMouseUp;
   FColorDock.FCode.OnExit := ColorCodeExit;
   FColorDock.FCode.OnKeyDown := ColorCodeKeyDown;
   ConnectStyleSlider(FColorDock.FTransparency);
@@ -626,6 +707,10 @@ begin
   FView.OnMouseDown := ViewDown;
   FView.OnMouseMove := ViewMove;
   FView.OnMouseUp := ViewUp;
+  FCaptureTimer := TTimer.Create(Self);
+  FCaptureTimer.Enabled := False;
+  FCaptureTimer.Interval := 100;
+  FCaptureTimer.OnTimer := CheckMouseCapture;
   ActiveControl := FView;
   SyncControls;
 
@@ -641,6 +726,7 @@ end;
 
 destructor TMarkerEditor.Destroy;
 begin
+  if FCaptureTimer <> nil then FCaptureTimer.Enabled := False;
   if FView <> nil then FView.FEditor := nil;
   FStrokeSamples.Free;
   FRedo.Free;
@@ -669,13 +755,16 @@ end;
 procedure TMarkerEditor.SyncControls;
 var S: TStrokeStyle;
 begin
+  if FClosing then Exit;
   FSync := True;
   try
     S := CurrentStyle;
     FPenPicker.ItemIndex := Ord(S.Kind);
-    SyncColor(S.RGB);
+    SyncColor;
+    FOutlineButton.CheckState := TSyncLyricsToolbarCheckState(Ord(FDoc.Decoration.OutlineEnabled));
+    FShadowButton.CheckState := TSyncLyricsToolbarCheckState(Ord(FDoc.Decoration.ShadowEnabled));
     FSize.Position := Round(S.Width);
-    FSizeValue.Caption := IntToStr(FSize.Position) + ' px';
+    FSizeValue.Caption := IntToStr(Round(S.Width)) + ' px';
     FColorDock.FTransparency.Position := S.Transparency;
     FColorDock.FTransparencyValue.Caption := IntToStr(S.Transparency) + '%';
     FTipPicker.ItemIndex := Ord(S.Shape);
@@ -735,7 +824,7 @@ begin
   SetLength(FDoc.Strokes, Length(FDoc.Strokes) + 1);
   FDoc.Strokes[High(FDoc.Strokes)] := Stroke;
   FPathsDirty := True;
-  if FRenderValid then
+  if FRenderValid and not FDoc.Decoration.Enabled then
   begin
     FRenderValid := False;
     FRenderer.RenderPreview(BuildPath(Stroke, FDoc.Width), (Stroke.Input = ikPen) and FPreviewFreehand);
@@ -744,7 +833,8 @@ begin
     FPreviewActive := False;
     FPreviewFreehand := False;
     FRenderValid := True;
-  end;
+  end
+  else FRenderValid := False;
   SyncControls;
   FView.Invalidate;
 end;
@@ -808,6 +898,7 @@ begin
   Tool := TMarkerTool(TSpeedButton(Sender).Tag);
   if Tool = FTool then Exit;
   EndDrag(True);
+  EndDecorationDrag(True);
   FinishCurve;
   FinishFreehand(True);
   FTool := Tool;
@@ -824,12 +915,14 @@ begin
   if Length(Indices) = 0 then Exit;
   FSelected := Indices[High(Indices)];
   FStyle := FDoc.Strokes[FSelected].Style;
+  FStyle.Width := Min(FStyle.Width, MaxEditorStrokeWidth);
 end;
 
 procedure TMarkerEditor.UndoClick(Sender: TObject);
 begin
   FStyleGesture := nil;
   EndDrag(False);
+  EndDecorationDrag(False);
   if Length(FPending) > 0 then
   begin
     SetLength(FPending, Length(FPending) - 1);
@@ -850,6 +943,7 @@ procedure TMarkerEditor.RedoClick(Sender: TObject);
 begin
   FStyleGesture := nil;
   EndDrag(False);
+  EndDecorationDrag(False);
   if (FRedo.Count = 0) or (Length(FPending) > 0) then Exit;
   FUndo.Add(FDoc);
   FDoc := FRedo.Last;
@@ -999,6 +1093,7 @@ begin
   if ChangedStroke then
   begin
     FStyle := CurrentStyle;
+    FStyle.Width := Min(FStyle.Width, MaxEditorStrokeWidth);
     Changed;
   end;
 end;
@@ -1007,7 +1102,8 @@ procedure TMarkerEditor.StyleMouseDown(Sender: TObject; Button: TMouseButton;
   Shift: TShiftState; X, Y: Integer);
 begin
   if Button <> mbLeft then Exit;
-  if ((Sender = FColorDock.FArea) or (Sender = FColorDock.FHue)) and (ActiveControl = FColorDock.FCode) then
+  if ((Sender = FColorDock.FPicker.SVArea) or (Sender = FColorDock.FPicker.HueBar)) and
+    (ActiveControl = FColorDock.FCode) then
     FView.SetFocus;
   FStyleGesture := TControl(Sender);
   FRecordedStyleGesture := False;
@@ -1057,86 +1153,268 @@ begin
   ApplyStyle(Sender, Field, Value);
 end;
 
-procedure TMarkerEditor.SyncColor(Color: Cardinal);
-var Sample: TColor; Hue, Saturation, Value: Double;
+procedure TMarkerEditor.SyncColor;
+var
+  PaletteRGB: array[TMarkerColorTarget] of Cardinal;
+  Target: TMarkerColorTarget;
+  Button: TSyncLyricsToolbarButton;
+  Value: Cardinal;
+  Sample: TColor;
 begin
-  Sample := RGB(Color shr 16, (Color shr 8) and 255, Color and 255);
-  if FColorDock.FArea.Color <> Sample then
+  PaletteRGB[ctInk] := CurrentStyle.RGB;
+  PaletteRGB[ctOutline] := FDoc.Decoration.OutlineRGB;
+  PaletteRGB[ctShadow] := FDoc.Decoration.ShadowRGB;
+  for Target := Low(TMarkerColorTarget) to High(TMarkerColorTarget) do
   begin
-    ColorToHsv(Sample, Hue, Saturation, Value);
-    if Saturation > 0 then FColorDock.FHue.Color := HsvToColor(Hue, 1, 1);
-    FColorDock.FArea.BaseColor := FColorDock.FHue.Color;
-    FColorDock.FArea.Color := Sample;
+    Button := FColorDock.FTargets.Items[Ord(Target)];
+    Button.CheckState := TSyncLyricsToolbarCheckState(Ord(Target = FColorTarget));
+    Value := PaletteRGB[Target];
+    Button.AccentColor := RGB(Value shr 16, (Value shr 8) and 255, Value and 255);
   end;
+  Value := PaletteRGB[FColorTarget];
+  Sample := RGB(Value shr 16, (Value shr 8) and 255, Value and 255);
+  if FColorDock.FPicker.Color <> Sample then FColorDock.FPicker.Color := Sample;
   FColorDock.FSample.Brush.Color := Sample;
-  FColorDock.FCode.Text := '#' + IntToHex(Color, 6);
+  FColorDock.FCode.Text := '#' + IntToHex(Value, 6);
   FColorDock.FCode.Modified := False;
+  FColorDock.FTitle.Caption := FColorDock.FTargets.Items[Ord(FColorTarget)].Hint;
+  FColorDock.FTransparencyTitle.Visible := FColorTarget = ctInk;
+  FColorDock.FTransparencyValue.Visible := FColorTarget = ctInk;
+  FColorDock.FTransparency.Visible := FColorTarget = ctInk;
+end;
+
+procedure TMarkerEditor.ColorTargetClick(Sender: TObject; Button: TSyncLyricsToolbarButton);
+begin
+  ColorCodeExit(nil);
+  FColorTarget := TMarkerColorTarget(Button.Tag);
+  SyncColor;
 end;
 
 procedure TMarkerEditor.ColorChange(Sender: TObject);
-var Saturation, Brightness: Double; Sample: Cardinal; Value: TStrokeStyle;
 begin
   if FSync then Exit;
-  if Sender = FColorDock.FHue then
+  if (FStyleGesture = FColorDock.FPicker.HueBar) or (FStyleGesture = FColorDock.FPicker.SVArea) then
+    Sender := FStyleGesture;
+  ApplyColor(FColorDock.FPicker.Color, Sender);
+end;
+
+procedure TMarkerEditor.ApplyColor(Color: TColor; Sender: TObject);
+var Sample, Value: Cardinal; Style: TStrokeStyle; Decoration: TMarkerDecoration;
+begin
+  Sample := ColorToRGB(Color);
+  Value := (Cardinal(GetRValue(Sample)) shl 16) or (Cardinal(GetGValue(Sample)) shl 8) or GetBValue(Sample);
+  if FColorTarget = ctInk then
   begin
-    ColorToSv(FColorDock.FArea.Color, Saturation, Brightness);
-    FColorDock.FArea.BaseColor := FColorDock.FHue.Color;
-    FColorDock.FArea.Color := HsvToColor(ColorHue(FColorDock.FHue.Color), Saturation, Brightness);
+    Style := CurrentStyle;
+    Style.RGB := Value;
+    ApplyStyle(Sender, sfColor, Style);
+    Exit;
   end;
-  Sample := ColorToRGB(FColorDock.FArea.Color);
-  Value := CurrentStyle;
-  Value.RGB := (Cardinal(GetRValue(Sample)) shl 16) or
-    (Cardinal(GetGValue(Sample)) shl 8) or GetBValue(Sample);
-  ApplyStyle(Sender, sfColor, Value);
+  Decoration := FDoc.Decoration;
+  if FColorTarget = ctOutline then Decoration.OutlineRGB := Value else Decoration.ShadowRGB := Value;
+  ApplyDecoration(Decoration, Sender);
 end;
 
 procedure TMarkerEditor.ColorCodeExit(Sender: TObject);
-var Sample: TColor; Value: TStrokeStyle;
+var Sample: TColor;
 begin
   if FSync or not FColorDock.FCode.Modified then Exit;
-  if TryParseColorCode(FColorDock.FCode.Text, Sample) then
-  begin
-    Value := CurrentStyle;
-    Value.RGB := (Cardinal(GetRValue(Sample)) shl 16) or
-      (Cardinal(GetGValue(Sample)) shl 8) or GetBValue(Sample);
-    ApplyStyle(Sender, sfColor, Value);
-  end;
-  SyncColor(CurrentStyle.RGB);
+  if TryParseColorCode(FColorDock.FCode.Text, Sample) then ApplyColor(Sample, Sender);
+  if not FClosing then SyncColor;
 end;
 
 procedure TMarkerEditor.ColorCodeKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
 begin
   case Key of
     VK_RETURN: ColorCodeExit(Sender);
-    VK_ESCAPE: SyncColor(CurrentStyle.RGB);
+    VK_ESCAPE: SyncColor;
   else
     Exit;
   end;
   Key := 0;
 end;
 
-function ReturnToEditor(const ErrorMessage: string): Boolean;
+procedure TMarkerEditor.DecorationClick(Sender: TObject; Button: TSyncLyricsToolbarButton);
+var Decoration: TMarkerDecoration;
 begin
-  Result := not Application.Terminated and
-    (MessageDlg(ErrorMessage + sLineBreak + sLineBreak +
-      '編集画面に戻りますか？「いいえ」で未保存の変更を破棄して閉じます。',
-      mtError, [mbYes, mbNo], 0, mbNo) = mrYes);
+  Decoration := FDoc.Decoration;
+  if Button = FOutlineButton then Decoration.OutlineEnabled := Button.CheckState = tbcsChecked
+  else Decoration.ShadowEnabled := Button.CheckState = tbcsChecked;
+  ApplyDecoration(Decoration, Button);
 end;
 
-procedure TMarkerEditor.EditorClose(Sender: TObject; var Action: TCloseAction);
+procedure TMarkerEditor.ApplyDecoration(const Decoration: TMarkerDecoration; Sender: TObject);
 begin
-  try
-    if ActiveControl = FColorDock.FCode then ColorCodeExit(FColorDock.FCode);
-    FStyleGesture := nil;
-    FRenderValid := False;
-    EndDrag(False);
-    FinishFreehand(False);
-    FinishCurve;
-    FClosingJSON := WriteDocument(FDoc);
-  except
-    on E: Exception do
-      if ReturnToEditor(E.Message) then Action := caNone;
+  if Decoration.Matches(FDoc.Decoration) then Exit;
+  if (FStyleGesture <> nil) and (Sender = FStyleGesture) and (GetCaptureControl = FStyleGesture) then
+  begin
+    if not FRecordedStyleGesture then
+    begin
+      PushUndo(FDoc);
+      FRecordedStyleGesture := True;
+    end;
+  end
+  else PushUndo(FDoc);
+  FDoc.Decoration := Decoration;
+  FRenderValid := False;
+  SyncControls;
+  FView.Invalidate;
+end;
+
+function TMarkerEditor.DecorationOverlay: TMarkerDecorationOverlay;
+var Bounds: TRect; Scale: Double;
+begin
+  Bounds := FRenderer.InkBounds;
+  if FMouseDrawing or (FPenID <> 0) or (Length(FPending) > 0) or (FDragging <> dpNone) then
+    Bounds := TRect.Empty;
+  OffsetRect(Bounds, FContent.Left, FContent.Top);
+  Scale := Min(FContent.Width / Max(1, FDoc.Width), FContent.Height / Max(1, FDoc.Height));
+  Result := TMarkerDecorationOverlay.Create(Bounds, FDoc.Decoration, FDecorationDrag,
+    Scale, FView.ClientRect, FView.CurrentPPI);
+end;
+
+function TMarkerEditor.BeginDecorationDrag(const P: TPoint; PointerID: Cardinal): Boolean;
+begin
+  if FDecorationDrag <> ddNone then Exit(False);
+  FDecorationDrag := DecorationOverlay.HitTest(P);
+  Result := FDecorationDrag <> ddNone;
+  if not Result then Exit;
+  if Visible and FView.CanFocus and not FView.Focused then FView.SetFocus;
+  FDecorationOrigin := P;
+  FDecorationDragScale := Max(1.0, Min(FContent.Width / Max(1, FDoc.Width),
+    FContent.Height / Max(1, FDoc.Height)));
+  FDecorationBefore := FDoc.Decoration;
+  FDecorationPointerID := PointerID;
+  if PointerID = 0 then SetCapture(FView.Handle);
+  FView.Invalidate;
+end;
+
+procedure TMarkerEditor.MoveDecorationDrag(const P: TPoint);
+const
+  OutlineGain = 0.10;
+  ShadowGain = 0.35;
+var Decoration: TMarkerDecoration; X, Y: Double;
+begin
+  Decoration := FDecorationBefore;
+  X := (P.X - FDecorationOrigin.X) / FDecorationDragScale;
+  Y := (P.Y - FDecorationOrigin.Y) / FDecorationDragScale;
+  case FDecorationDrag of
+    ddOutlineWidth:
+      Decoration.OutlineWidth := EnsureRange(Round(Decoration.OutlineWidth + X * OutlineGain), 1, MaxOutlineWidth);
+    ddShadowOffset:
+      begin
+        Decoration.ShadowX := EnsureRange(Round(Decoration.ShadowX + X * ShadowGain), -MaxShadowOffset, MaxShadowOffset);
+        Decoration.ShadowY := EnsureRange(Round(Decoration.ShadowY + Y * ShadowGain), -MaxShadowOffset, MaxShadowOffset);
+      end;
+  else
+    Exit;
   end;
+  if Decoration.Matches(FDoc.Decoration) then Exit;
+  FDoc.Decoration := Decoration;
+  FRenderValid := False;
+  FView.Invalidate;
+end;
+
+procedure TMarkerEditor.EndDecorationDrag(Cancel: Boolean);
+var Before: TMarkerDocument; MouseDrag: Boolean;
+begin
+  if FDecorationDrag = ddNone then Exit;
+  MouseDrag := FDecorationPointerID = 0;
+  FDecorationDrag := ddNone;
+  FDecorationPointerID := 0;
+  if MouseDrag and (GetCapture = FView.Handle) then ReleaseCapture;
+  if not FDoc.Decoration.Matches(FDecorationBefore) then
+  begin
+    if Cancel then FDoc.Decoration := FDecorationBefore
+    else
+    begin
+      Before := FDoc;
+      Before.Decoration := FDecorationBefore;
+      PushUndo(Before);
+    end;
+    FRenderValid := False;
+    SyncControls;
+  end;
+  FView.Invalidate;
+end;
+
+function TMarkerEditor.EditorCapture: HWND;
+begin
+  Result := GetCapture;
+  if (Result <> 0) and not IsChild(Handle, Result) then Result := 0;
+end;
+
+procedure TMarkerEditor.ReleaseEditorCapture(CaptureWindow: HWND);
+begin
+  if (CaptureWindow = 0) or (CaptureWindow <> GetCapture) then Exit;
+  SendMessage(CaptureWindow, WM_CANCELMODE, 0, 0);
+  if GetCapture = CaptureWindow then ReleaseCapture;
+end;
+
+procedure TMarkerEditor.CheckMouseCapture(Sender: TObject);
+var CaptureWindow: HWND;
+begin
+  CaptureWindow := EditorCapture;
+  if (CaptureWindow = 0) or PrimaryMouseButtonDown then
+  begin
+    FReleasedCapture := 0;
+    Exit;
+  end;
+  // 通常のボタン解放が届かず、子コントロールに捕捉が残った場合だけ解除する。
+  if CaptureWindow <> FReleasedCapture then
+  begin
+    FReleasedCapture := CaptureWindow;
+    Exit;
+  end;
+  FReleasedCapture := 0;
+  if CaptureWindow = FView.Handle then
+  begin
+    EndDrag(False);
+    if FDecorationPointerID = 0 then EndDecorationDrag(False);
+    if FMouseDrawing then FinishFreehand(False);
+  end;
+  FStyleGesture := nil;
+  ReleaseEditorCapture(CaptureWindow);
+end;
+
+procedure TMarkerEditor.WMSysCommand(var Message: TWMSysCommand);
+begin
+  // SYNC_AutoWriting と同様、タイトルバーの閉じる操作をモーダル終了に渡す。
+  if (Message.CmdType and $FFF0) = SC_CLOSE then
+  begin
+    Close;
+    Message.Result := 0;
+  end
+  else inherited;
+end;
+
+procedure TMarkerEditor.CloseEditor(Sender: TObject; var CanClose: Boolean);
+begin
+  CanClose := True;
+  FClosing := True;
+  FCaptureTimer.Enabled := False;
+  FReleasedCapture := 0;
+  ReleaseEditorCapture(EditorCapture);
+end;
+
+function TMarkerEditor.FinishEditing: string;
+begin
+  ColorCodeExit(FColorDock.FCode);
+  FStyleGesture := nil;
+  FRenderValid := False;
+  EndDrag(False);
+  EndDecorationDrag(False);
+  FinishFreehand(False);
+  FinishCurve;
+  Result := WriteDocument(FDoc);
+end;
+
+function ReturnToEditor(OwnerWindow: HWND; const ErrorMessage: string): Boolean;
+begin
+  Result := not Application.Terminated and
+    (Winapi.Windows.MessageBox(OwnerWindow, PChar(ErrorMessage + sLineBreak + sLineBreak +
+      '編集画面に戻りますか？「いいえ」で未保存の変更を破棄して閉じます。'),
+      '手描きマーカー', MB_YESNO or MB_ICONERROR or MB_DEFBUTTON1) = IDYES);
 end;
 
 function TMarkerEditor.IsShortCut(var Message: TWMKey): Boolean;
@@ -1170,6 +1448,7 @@ begin
   if (ActiveControl = FColorDock.FCode) and (Key in [VK_RETURN, VK_ESCAPE]) then Exit;
   if (Shift = [ssCtrl, ssShift]) and (Key = Ord('Z')) then RedoClick(nil)
   else if (Key = VK_RETURN) and (Length(FPending) > 0) then FinishCurve
+  else if (Key = VK_ESCAPE) and (FDecorationDrag <> ddNone) then EndDecorationDrag(True)
   else if (Key = VK_ESCAPE) and (FDragging <> dpNone) then EndDrag(True)
   else if (Key = VK_ESCAPE) and (FMouseDrawing or (FPenID <> 0)) then FinishFreehand(True)
   else if (Key = VK_ESCAPE) and (Length(FPending) > 0) then
@@ -1296,6 +1575,8 @@ var P: TPointF; I, Segment, Hit, HitSegment, Index: Integer; T, HitT, Limit: Sin
   InsertWithClick: Boolean;
 begin
   if (FTool <> mtSelect) and (PromotedMouse or (FPenID <> 0)) then Exit;
+  if FDecorationDrag <> ddNone then Exit;
+  if (Button = mbLeft) and BeginDecorationDrag(Point(X, Y), 0) then Exit;
   FView.SetFocus;
   if FTool = mtContinuous then
   begin
@@ -1381,6 +1662,17 @@ end;
 procedure TMarkerEditor.ViewMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
 var P, Offset: TPointF; Stroke: ^TMarkerStroke; Original: TMarkerStroke; I: Integer;
 begin
+  if FDecorationDrag <> ddNone then
+  begin
+    if (FDecorationPointerID = 0) and not PromotedMouse then MoveDecorationDrag(Point(X, Y));
+    Exit;
+  end;
+  case DecorationOverlay.HitTest(Point(X, Y)) of
+    ddOutlineWidth: FView.Cursor := crSizeWE;
+    ddShadowOffset: FView.Cursor := crSizeAll;
+  else
+    FView.Cursor := crDefault;
+  end;
   if FTool <> mtSelect then
   begin
     if PromotedMouse then Exit;
@@ -1431,7 +1723,13 @@ end;
 procedure TMarkerEditor.ViewUp(Sender: TObject; Button: TMouseButton;
   Shift: TShiftState; X, Y: Integer);
 begin
-  if (Button = mbLeft) and FMouseDrawing and not PromotedMouse then
+  if (Button = mbLeft) and (FDecorationDrag <> ddNone) and (FDecorationPointerID = 0) then
+  begin
+    MoveDecorationDrag(Point(X, Y));
+    EndDecorationDrag(False);
+    Exit;
+  end;
+  if (Button = mbLeft) and FMouseDrawing and (not PromotedMouse or not PrimaryMouseButtonDown) then
   begin
     AddFreehandSample(Point(X, Y), GetTickCount, 1);
     FinishFreehand(False);
@@ -1467,23 +1765,80 @@ begin
   FBeforeDrag := Default(TMarkerDocument);
 end;
 
-procedure TMarkerEditor.AddFreehandSample(const P: TPoint; Timestamp: Cardinal; Pressure: Single);
-var Sample, Previous: TPenSample; Elapsed: UInt64;
+procedure TMarkerEditor.AddFreehandSample(const P: TPoint; Timestamp: Cardinal; Pressure: Single;
+  HasPressure: Boolean);
+var Sample, Previous: TPenSample; Elapsed: UInt64; I: Integer;
 begin
   if FStrokeSamples.Count >= MaxStrokePoints then Exit;
   Elapsed := (UInt64(Timestamp) + UInt64($100000000) - FStrokeStart) and UInt64($FFFFFFFF);
   if Elapsed > 86400000 then Exit;
   Sample.Position := ToWorld(P.X, P.Y);
   Sample.Milliseconds := Integer(Elapsed);
+  if (FStrokeSamples.Count > 0) and (Sample.Milliseconds < FStrokeSamples.Last.Milliseconds) then Exit;
+  if not HasPressure then
+  begin
+    Pressure := 1;
+    if FStrokeSamples.Count > 0 then Pressure := FStrokeSamples.Last.Pressure;
+  end
+  else if (FPenID <> 0) and not FPenHasPressure then
+  begin
+    FPenHasPressure := True;
+    // ペン先が触れた直後に筆圧が届かない場合は、最初の実測値で補う。
+    if (FStrokeSamples.Count > 0) and (FStrokeSamples.Last.Pressure <> Pressure) then
+    begin
+      for I := 0 to FStrokeSamples.Count - 1 do
+      begin
+        Previous := FStrokeSamples[I];
+        Previous.Pressure := Pressure;
+        FStrokeSamples[I] := Previous;
+      end;
+      FPreviewFreehand := False;
+    end;
+  end;
   Sample.Pressure := Pressure;
   if FStrokeSamples.Count > 0 then
   begin
     Previous := FStrokeSamples.Last;
-    if Sample.Milliseconds < Previous.Milliseconds then Exit;
     if (Sample.Milliseconds = Previous.Milliseconds) and (Sample.Position = Previous.Position)
       and (Sample.Pressure = Previous.Pressure) then Exit;
   end;
   FStrokeSamples.Add(Sample);
+end;
+
+procedure TMarkerEditor.TaperPenLift;
+const
+  TailMilliseconds = 50;
+var
+  First, I, Last, Cutoff: Integer;
+  Distance, Limit, Traveled: Single;
+  Anchor, Sample: TPenSample;
+begin
+  if not FPenHasPressure or (FStrokeSamples.Count < 2) then Exit;
+  Last := FStrokeSamples.Count - 1;
+  Cutoff := FStrokeSamples[Last].Milliseconds - TailMilliseconds;
+  Limit := Max(10.0, FStyle.Width);
+  First := Last;
+  Distance := 0;
+  // ペンを離す直前に移動した区間だけを払う。
+  while (First > 0) and (FStrokeSamples[First - 1].Milliseconds >= Cutoff) do
+  begin
+    Distance := Distance + Magnitude(FStrokeSamples[First].Position - FStrokeSamples[First - 1].Position);
+    Dec(First);
+    if Distance >= Limit then Break;
+  end;
+  if Distance < EnsureRange(FStyle.Width / 8, 2.0, 4.0) then Exit;
+
+  Anchor := FStrokeSamples[First];
+  Traveled := 0;
+  for I := First + 1 to Last do
+  begin
+    Sample := FStrokeSamples[I];
+    Traveled := Traveled + Magnitude(Sample.Position - FStrokeSamples[I - 1].Position);
+    if I = Last then Sample.Pressure := 0
+    else Sample.Pressure := Min(Sample.Pressure, Anchor.Pressure * Max(0.0, 1 - Traveled / Distance));
+    FStrokeSamples[I] := Sample;
+  end;
+  FPreviewFreehand := False;
 end;
 
 procedure TMarkerEditor.FinishFreehand(Cancel: Boolean);
@@ -1511,13 +1866,10 @@ procedure TMarkerEditor.AddPenHistory(ID: Cardinal; const Pen: POINTER_PEN_INFO;
   IncludeHistory: Boolean);
 var History: TArray<POINTER_PEN_INFO>; Count: Cardinal; I: Integer;
   procedure Append(const Info: POINTER_PEN_INFO);
-  var Pressure: Single;
   begin
-    Pressure := 1;
-    if (Info.penMask and PEN_MASK_PRESSURE) <> 0 then
-      Pressure := Min(1.0, Info.pressure / 1024);
     AddFreehandSample(FView.ScreenToClient(Info.pointerInfo.ptPixelLocation),
-      Info.pointerInfo.dwTime, Pressure);
+      Info.pointerInfo.dwTime, Min(1.0, Info.pressure / 1024),
+      (Info.penMask and PEN_MASK_PRESSURE) <> 0);
   end;
 begin
   Count := Pen.pointerInfo.historyCount;
@@ -1537,20 +1889,35 @@ function TMarkerEditor.HandlePointer(const Msg: TMessage): Boolean;
 var ID: Cardinal; Pen: POINTER_PEN_INFO; P: TPoint;
 begin
   Result := False;
-  if FTool = mtSelect then Exit;
   ID := LoWord(Msg.WParam);
   if Msg.Msg = WM_POINTERCAPTURECHANGED then
   begin
-    if (FPenID <> 0) and (ID = FPenID) then
+    if (FDecorationPointerID <> 0) and (ID = FDecorationPointerID) then
+    begin
+      EndDecorationDrag(True);
+      Result := True;
+    end
+    else if (FPenID <> 0) and (ID = FPenID) then
     begin
       FinishFreehand(True);
       Result := True;
     end;
     Exit;
   end;
+  if (FDecorationPointerID <> 0) and (ID = FDecorationPointerID) then
+  begin
+    if GetPointerPenInfo(ID, @Pen) then
+      MoveDecorationDrag(FView.ScreenToClient(Pen.pointerInfo.ptPixelLocation));
+    if Msg.Msg = WM_POINTERUP then EndDecorationDrag(False);
+    Exit(True);
+  end;
+  if (FTool = mtSelect) and (Msg.Msg <> WM_POINTERDOWN) then Exit;
   if not GetPointerPenInfo(ID, @Pen) then Exit;
-  Result := True;
   P := FView.ScreenToClient(Pen.pointerInfo.ptPixelLocation);
+  if FDecorationDrag <> ddNone then Exit(True);
+  if (Msg.Msg = WM_POINTERDOWN) and BeginDecorationDrag(P, ID) then Exit(True);
+  if FTool = mtSelect then Exit;
+  Result := True;
   if FTool = mtContinuous then
   begin
     case Msg.Msg of
@@ -1568,11 +1935,17 @@ begin
     if (FPenID <> 0) or FMouseDrawing or not FContent.Contains(P) then Exit;
     FView.SetFocus;
     FPenID := ID;
+    FPenHasPressure := False;
     FStrokeStart := Pen.pointerInfo.dwTime;
   end;
   if ID <> FPenID then Exit;
   AddPenHistory(ID, Pen, Msg.Msg <> WM_POINTERDOWN);
-  if Msg.Msg = WM_POINTERUP then FinishFreehand(False) else FView.Invalidate;
+  if Msg.Msg = WM_POINTERUP then
+  begin
+    TaperPenLift;
+    FinishFreehand(False);
+  end
+  else FView.Invalidate;
 end;
 
 procedure TMarkerEditor.DrawSelection;
@@ -1777,7 +2150,7 @@ begin
   if not FRenderValid or (W <> FBitmap.Width) or (H <> FBitmap.Height) then
   begin
     EnsurePaths;
-    Pixels := FRenderer.Render(FPaths, FDoc.Width, FDoc.Height, W, H, 1E20);
+    Pixels := FRenderer.Render(FPaths, FDoc.Width, FDoc.Height, W, H, 1E20, FDoc.Decoration);
     FRenderValid := Length(Pixels) > 0;
     if not FRenderValid then Exit;
   end
@@ -1809,6 +2182,7 @@ begin
   if Length(Pixels) > 0 then ComposePreview(Pixels, W, H);
   FView.Canvas.Draw(FContent.Left, FContent.Top, FBitmap);
   DrawSelection;
+  DecorationOverlay.Draw(FView.Canvas);
 end;
 
 procedure OpenMarkerEditor(OwnerWindow: HWND; const Document: TMarkerDocument;
@@ -1828,17 +2202,22 @@ begin
     Editor := TMarkerEditor.CreateEditor(OwnerWindow, Document, Background);
     try
       repeat
-        Editor.FClosingJSON := '';
-        Editor.ShowModal;
-        if Editor.FClosingJSON = '' then Break;
-        // The owner is re-enabled after ShowModal. AviUtl2 may update its
-        // windows while the edit section commits the data.
+        Editor.FClosing := False;
+        Editor.SyncControls;
+        Editor.FCaptureTimer.Enabled := True;
         try
-          if Save(Editor.FClosingJSON) then Break;
+          Editor.ShowModal;
+        finally
+          Editor.FCaptureTimer.Enabled := False;
+        end;
+        if not Editor.FClosing then Break;
+        // Capture is released and the editor is hidden before serializing or saving.
+        try
+          if Save(Editor.FinishEditing) then Break;
           raise EInvalidOp.Create('描画データを保存できませんでした。');
         except
           on E: Exception do
-            if not ReturnToEditor(E.Message) then Break;
+            if not ReturnToEditor(OwnerWindow, E.Message) then Break;
         end;
       until Application.Terminated;
     finally

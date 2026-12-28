@@ -14,6 +14,7 @@ type
   private
     FWidth, FHeight, FTilesAcross: Integer;
     FScaleX, FScaleY, FWidthScale: Single;
+    FInkBounds: TRect;
     FPixels: TRGBAPixels;
     FCoverage: TArray<Byte>;
     FTileMinimum: TArray<Byte>;
@@ -36,14 +37,19 @@ type
   public
     // The buffer is owned by the renderer and may change on the next render.
     function Render(const Paths: TMarkerPaths; SourceWidth, SourceHeight, Width,
-      Height: Integer; Elapsed: Double): TRGBAPixels;
+      Height: Integer; Elapsed: Double): TRGBAPixels; overload;
+    function Render(const Paths: TMarkerPaths; SourceWidth, SourceHeight, Width,
+      Height: Integer; Elapsed: Double; const Decoration: TMarkerDecoration): TRGBAPixels; overload;
     // Draw one active stroke over the preceding Render. Append is valid when
     // the existing path points are unchanged and only new points were added.
     function RenderPreview(const Path: TMarkerPath; Append: Boolean): TRGBAPixels;
     function FinishPreview(Keep: Boolean): TRGBAPixels;
+    property InkBounds: TRect read FInkBounds;
   end;
 
 implementation
+
+uses DrawMarker_Decorations;
 
 const
   TileSize = 16;
@@ -634,8 +640,15 @@ end;
 
 function TMarkerRenderer.Render(const Paths: TMarkerPaths; SourceWidth, SourceHeight,
   Width, Height: Integer; Elapsed: Double): TRGBAPixels;
+begin
+  Result := Render(Paths, SourceWidth, SourceHeight, Width, Height, Elapsed, DefaultMarkerDecoration);
+end;
+
+function TMarkerRenderer.Render(const Paths: TMarkerPaths; SourceWidth, SourceHeight,
+  Width, Height: Integer; Elapsed: Double; const Decoration: TMarkerDecoration): TRGBAPixels;
 var Path: TMarkerPath; Size: Integer;
 begin
+  FInkBounds := TRect.Empty;
   if (Width <= 0) or (Height <= 0) or (SourceWidth <= 0) or (SourceHeight <= 0) or
     (Int64(Width) * Height > 40 * 1024 * 1024) then Exit(nil);
   FinishPreview(True);
@@ -656,6 +669,7 @@ begin
     MarkPath(Path, Elapsed - Path.Start, 1);
     BlendStroke(Path.Style);
   end;
+  FInkBounds := ApplyMarkerDecoration(FPixels, FWidth, FHeight, FScaleX, FScaleY, Decoration);
   Result := FPixels;
 end;
 

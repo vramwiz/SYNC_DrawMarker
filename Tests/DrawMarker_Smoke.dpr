@@ -10,6 +10,7 @@ uses
   DrawMarker_Capture in '..\Source\Plugin\Filter\DrawMarker_Capture.pas',
   DrawMarker_Model in '..\Source\Common\DrawMarker_Model.pas',
   DrawMarker_Curves in '..\Source\Common\DrawMarker_Curves.pas',
+  DrawMarker_Decorations in '..\Source\Common\DrawMarker_Decorations.pas',
   DrawMarker_Renderer in '..\Source\Common\DrawMarker_Renderer.pas';
 
 type
@@ -33,6 +34,7 @@ function MakeDocument: TMarkerDocument;
 begin
   Result.Width := 320;
   Result.Height := 180;
+  Result.Decoration := DefaultMarkerDecoration;
   SetLength(Result.Strokes, 2);
   with Result.Strokes[0] do
   begin
@@ -171,6 +173,52 @@ begin
   Writeln('Chalk texture, pressure and saved drawing PASS');
 end;
 
+procedure TestWaitTiming;
+var
+  Doc: TMarkerDocument;
+  Paths: TMarkerPaths;
+  Factor: Integer;
+  FirstEnd, SecondEnd, ThirdEnd: Double;
+
+  procedure AddStroke(Index, StartX, EndX: Integer);
+  begin
+    Doc.Strokes[Index] := Default(TMarkerStroke);
+    Doc.Strokes[Index].Input := ikPen;
+    SetLength(Doc.Strokes[Index].Samples, 2);
+    Doc.Strokes[Index].Samples[0].Position := PointF(StartX, 20);
+    Doc.Strokes[Index].Samples[1].Position := PointF(EndX, 20);
+    Doc.Strokes[Index].Samples[1].Milliseconds := 500;
+  end;
+
+begin
+  Doc := MakeDocument;
+  SetLength(Doc.Strokes, 4);
+  AddStroke(0, 0, 40);
+  AddStroke(1, 56, 80);
+  AddStroke(2, 144, 200);
+  AddStroke(3, 200, 220);
+  Paths := BuildPaths(Doc);
+  for Factor := 1 to 4 do
+  begin
+    FirstEnd := Paths[1].Start / Factor;
+    SecondEnd := Paths[2].Start / Factor + 0.05;
+    ThirdEnd := Paths[3].Start / Factor + 0.25;
+    Check(MarkerInkTime(Paths, FirstEnd + 0.04, Factor * 100, 0.20) = Paths[1].Start,
+      'A short move waits 0.05 seconds at each drawing speed');
+    Check(SameValue(MarkerInkTime(Paths, FirstEnd + 0.06, Factor * 100, 0.20),
+      Paths[1].Start + 0.01 * Factor, 1E-8), 'Drawing resumes at the configured speed');
+    Check(MarkerInkTime(Paths, SecondEnd + 0.19, Factor * 100, 0.20) = Paths[2].Start,
+      'The longer move waits the maximum 0.20 seconds at each drawing speed');
+    Check(SameValue(MarkerInkTime(Paths, SecondEnd + 0.21, Factor * 100, 0.20),
+      Paths[2].Start + 0.01 * Factor, 1E-8), 'Drawing resumes after the longer move');
+    Check(SameValue(MarkerInkTime(Paths, ThirdEnd + 0.02, Factor * 100, 0.20),
+      Paths[3].Start + 0.02 * Factor, 1E-8), 'Touching strokes have no added wait');
+    Check(MarkerInkTime(Paths, FirstEnd + 0.01, Factor * 100, 0) =
+      (FirstEnd + 0.01) * (Factor * 100) / 100, 'Zero wait uses the unchanged playback formula');
+  end;
+  Writeln('Distance-based wait, unchanged pause at higher speeds and zero wait PASS');
+end;
+
 procedure TestTipShapes;
 var
   Doc, Reloaded: TMarkerDocument;
@@ -294,6 +342,76 @@ begin
     Renderer.Free;
   end;
   Writeln('Pencil pressure and crayon grain PASS');
+end;
+
+procedure TestDecoration;
+var
+  Doc, Reloaded: TMarkerDocument;
+  Paths: TMarkerPaths;
+  Renderer: TMarkerRenderer;
+  Pixels, Earlier: TRGBAPixels;
+  JSON: string;
+
+  function Pixel(X, Y: Integer): TPIXEL_RGBA;
+  begin
+    Result := Pixels[Y * Doc.Width + X];
+  end;
+
+  function Render(Elapsed: Double): TRGBAPixels;
+  begin
+    Result := Renderer.Render(Paths, Doc.Width, Doc.Height, Doc.Width, Doc.Height, Elapsed, Doc.Decoration);
+  end;
+
+begin
+  Doc := MakeDocument;
+  SetLength(Doc.Strokes, 1);
+  Doc.Strokes[0].Style := DefaultStyle(pkNormal);
+  Doc.Strokes[0].Samples[0].Pressure := 1;
+  Reloaded := ReadDocument(WriteDocument(Doc), 1, 1);
+  Check(Reloaded.Decoration.Matches(DefaultMarkerDecoration), 'Legacy drawing decoration is off');
+
+  Doc.Decoration := DefaultMarkerDecoration;
+  Doc.Decoration.OutlineEnabled := True;
+  Doc.Decoration.OutlineRGB := $20D040;
+  Doc.Decoration.ShadowRGB := $3040E0;
+  Doc.Decoration.ShadowX := -10;
+  Doc.Decoration.ShadowY := 16;
+  JSON := WriteDocument(Doc);
+  Reloaded := ReadDocument(JSON, 1, 1);
+  Check(Reloaded.Decoration.Matches(Doc.Decoration) and (WriteDocument(Reloaded) = JSON),
+    'Decoration settings roundtrip, including the disabled shadow settings');
+
+  Paths := BuildPaths(Doc);
+  Renderer := TMarkerRenderer.Create;
+  try
+    Pixels := Render(1);
+    Check((Pixel(60, 40).R = $FF) and (Pixel(60, 40).A = 255), 'Outline preserves ink color');
+    Check((Pixel(60, 34).G = $D0) and (Pixel(60, 34).A = 255) and (Pixel(60, 30).A = 0),
+      'Outline follows the stroke mask at the configured width and color');
+    Check(Pixel(26, 56).A = 0, 'Disabled shadow is absent');
+
+    Doc.Decoration.OutlineEnabled := False;
+    Doc.Decoration.ShadowEnabled := True;
+    Pixels := Render(0.44);
+    Check((Pixel(26, 56).B = $E0) and (Pixel(26, 56).A > 0) and (Pixel(26, 56).A < 255),
+      'Shadow placement, color and opacity');
+    Check((Pixel(108, 56).A = 0) and (Pixel(60, 34).A = 0),
+      'Shadow follows the revealed stroke and disabled outline is absent');
+    Earlier := Copy(Pixels);
+    Pixels := Render(1);
+    Check(Pixel(108, 56).A > 0, 'Shadow reaches the animated end of the stroke');
+    Pixels := Render(0.44);
+    Check(CompareMem(@Earlier[0], @Pixels[0], Length(Earlier) * SizeOf(TPIXEL_RGBA)),
+      'Decorated reverse seek is deterministic');
+
+    Doc.Decoration.OutlineEnabled := True;
+    Pixels := Render(1);
+    Check((Pixel(60, 34).G = $D0) and (Pixel(108, 56).B = $E0) and (Pixel(60, 40).R = $FF),
+      'Shadow, outline and ink compose in order');
+  finally
+    Renderer.Free;
+  end;
+  Writeln('Decoration JSON, colors, width, offset and animated reveal PASS');
 end;
 
 procedure TestStrokePreview(Pen: TPenKind; Shape: TTipShape = tsRound);
@@ -469,8 +587,11 @@ var
   Host: THOST_APP_TABLE;
   Video: TFILTER_PROC_VIDEO;
   Obj: TOBJECT_INFO;
+  EditButton: PFILTER_ITEM_BUTTON;
+  DataGroup: PFILTER_ITEM_GROUP;
   Data: PFILTER_ITEM_STRING;
-  Speed: PFILTER_ITEM_TRACK;
+  Speed, WaitTrack: PFILTER_ITEM_TRACK;
+  Doc: TMarkerDocument;
   JSON: string;
 begin
   Handle := LoadLibrary(PChar(FileName));
@@ -493,13 +614,25 @@ begin
       RegisterPlugin(@Host);
       Check(FilterTable <> nil, 'Production filter registration');
       Check((FilterTable^.Flag and FILTER_FLAG_FILTER) <> 0, 'Filter object support');
-      Speed := PFILTER_ITEM_TRACK(FilterTable^.Items^);
-      Check((Speed^.Value = 100) and SameValue(Speed^.Step, 0.01), 'Speed default and precision');
-      Data := PFILTER_ITEM_STRING(PPointer(PByte(FilterTable^.Items) + 2 * SizeOf(Pointer))^);
+      EditButton := PFILTER_ITEM_BUTTON(FilterTable^.Items^);
+      Check((EditButton <> nil) and (string(EditButton^.ItemType) = 'button') and
+        (string(EditButton^.Name) = '描画を編集') and Assigned(EditButton^.Callback2), 'Edit button is first');
+      Speed := PFILTER_ITEM_TRACK(PPointer(PByte(FilterTable^.Items) + SizeOf(Pointer))^);
+      Check((Speed <> nil) and (string(Speed^.ItemType) = 'track') and (string(Speed^.Name) = '描画速度') and
+        (Speed^.Value = 100) and SameValue(Speed^.Step, 0.01), 'Drawing speed follows the edit button');
+      WaitTrack := PFILTER_ITEM_TRACK(PPointer(PByte(FilterTable^.Items) + 2 * SizeOf(Pointer))^);
+      Check((WaitTrack <> nil) and (string(WaitTrack^.ItemType) = 'track') and
+        (string(WaitTrack^.Name) = '待ち時間') and (WaitTrack^.Value = 0) and (WaitTrack^.S = 0) and
+        (WaitTrack^.E = 2) and SameValue(WaitTrack^.Step, 0.1), 'Wait time follows speed and uses 0.1 second steps up to 2');
+      DataGroup := PFILTER_ITEM_GROUP(PPointer(PByte(FilterTable^.Items) + 3 * SizeOf(Pointer))^);
+      Check((DataGroup <> nil) and (string(DataGroup^.ItemType) = 'group') and
+        (string(DataGroup^.Name) = '保存データ') and (DataGroup^.DefaultVisible = 0),
+        'Only the saved data belongs to a group that starts collapsed');
+      Data := PFILTER_ITEM_STRING(PPointer(PByte(FilterTable^.Items) + 4 * SizeOf(Pointer))^);
       Check((Data <> nil) and (string(Data^.ItemType) = 'string') and
-        (string(Data^.Name) = '描画データ'), 'Existing drawing data key and string type');
-      Check(PPointer(PByte(FilterTable^.Items) + 3 * SizeOf(Pointer))^ = nil,
-        'Drawing data has no hide rule in the filter item list');
+        (string(Data^.Name) = '描画データ'), 'The group contains the existing drawing data string');
+      Check(PPointer(PByte(FilterTable^.Items) + 5 * SizeOf(Pointer))^ = nil,
+        'There are no other items in the saved data group');
       JSON := WriteDocument(MakeDocument);
       Data^.Value := PChar(JSON);
       Obj := Default(TOBJECT_INFO);
@@ -527,6 +660,46 @@ begin
         Speed^.Value := 200;
         FilterTable^.Func_Proc_Video(@Video);
         Check(LastUpload[40 * 320 + 116].A > 0, '200% speed');
+        WaitTrack^.Value := 0.20;
+        Speed^.Value := 100;
+        Obj.Time := 1.03;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check((LastUpload[40 * 320 + 116].A > 0) and (LastUpload[100 * 320 + 26].A = 0),
+          'The next stroke is still waiting after 0.15 seconds at 100% speed');
+        Obj.Time := 1.10;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check(LastUpload[100 * 320 + 26].A > 0, 'The next stroke appears after the wait');
+        Speed^.Value := 400;
+        Obj.Time := 0.37;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check((LastUpload[40 * 320 + 116].A > 0) and (LastUpload[100 * 320 + 26].A = 0),
+          'The same wait applies to the next stroke at 400% speed');
+        Obj.Time := 0.44;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check(LastUpload[100 * 320 + 26].A > 0, 'The next stroke resumes after the same wait at 400% speed');
+        WaitTrack^.Value := 2;
+        Obj.Time := 1.50;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check(LastUpload[100 * 320 + 26].A = 0, 'A two-second wait is not clamped to the previous maximum');
+        Obj.Time := 2.24;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check(LastUpload[100 * 320 + 26].A > 0, 'The next stroke resumes after the two-second wait');
+        WaitTrack^.Value := 0;
+        Obj.Time := 0.37;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check(LastUpload[100 * 320 + 26].A > 0, 'Zero wait preserves the original AUX2 playback');
+        Doc := MakeDocument;
+        Doc.Decoration := DefaultMarkerDecoration;
+        Doc.Decoration.ShadowEnabled := True;
+        Doc.Decoration.ShadowY := 36;
+        Doc.Decoration.ShadowRGB := $3040E0;
+        JSON := WriteDocument(Doc);
+        Data^.Value := PChar(JSON);
+        Speed^.Value := 100;
+        Obj.Time := 0.44;
+        FilterTable^.Func_Proc_Video(@Video);
+        Check((LastUpload[76 * 320 + 50].B = $E0) and (LastUpload[76 * 320 + 50].A > 0) and
+          (LastUpload[76 * 320 + 116].A = 0), 'Production overlay includes the animated shadow');
         Check(Captures = 0, 'No GetImageData in normal playback');
       finally
         FilterTable^.Func_Destroy(1, Video.UserData);
@@ -537,15 +710,17 @@ begin
   finally
     FreeLibrary(Handle);
   end;
-  Writeln('Production AUX2 ABI, shader setup, overlay and speed PASS');
+  Writeln('Production AUX2 ABI, shader setup, overlay, speed and wait time PASS');
 end;
 
 begin
   try
     TestModel;
+    TestWaitTiming;
     TestChalk;
     TestTipShapes;
     TestPencilAndCrayon;
+    TestDecoration;
     TestStrokePreview(pkGlow);
     TestStrokePreview(pkChalk);
     TestStrokePreview(pkPencil, tsTriangle);

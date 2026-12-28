@@ -10,6 +10,8 @@ const
   MaxStrokePoints = 20000;
   MaxMarkerPoints = 80000;
   MaxMarkerJSON = 8 * 1024 * 1024;
+  MaxOutlineWidth = 32;
+  MaxShadowOffset = 64;
 
 type
   // 描画データの pen に序数を保存するため、新しい種類は末尾へ追加する。
@@ -53,10 +55,22 @@ type
     Anchors: TArray<TCurveAnchor>;
   end;
 
+  TMarkerDecoration = record
+    OutlineEnabled, ShadowEnabled: Boolean;
+    OutlineWidth, ShadowX, ShadowY: Integer;
+    OutlineRGB, ShadowRGB: Cardinal;
+    function Enabled: Boolean;
+    function Matches(const Other: TMarkerDecoration): Boolean;
+  end;
+
   TMarkerDocument = record
     Width, Height: Integer;
+    Decoration: TMarkerDecoration;
     Strokes: TArray<TMarkerStroke>;
   end;
+
+const
+  DefaultMarkerDecoration: TMarkerDecoration = (OutlineWidth: 3; ShadowX: 5; ShadowY: 5);
 
 function DefaultStyle(Kind: TPenKind): TStrokeStyle;
 function ReadDocument(const Text: string; Width, Height: Integer): TMarkerDocument;
@@ -83,6 +97,18 @@ function TStrokeStyle.Matches(const Other: TStrokeStyle): Boolean;
 begin
   Result := (Kind = Other.Kind) and (RGB = Other.RGB) and (Width = Other.Width) and
     (Transparency = Other.Transparency) and (Shape = Other.Shape) and (Rotation = Other.Rotation);
+end;
+
+function TMarkerDecoration.Enabled: Boolean;
+begin
+  Result := OutlineEnabled or ShadowEnabled;
+end;
+
+function TMarkerDecoration.Matches(const Other: TMarkerDecoration): Boolean;
+begin
+  Result := (OutlineEnabled = Other.OutlineEnabled) and (ShadowEnabled = Other.ShadowEnabled) and
+    (OutlineWidth = Other.OutlineWidth) and (ShadowX = Other.ShadowX) and (ShadowY = Other.ShadowY) and
+    (OutlineRGB = Other.OutlineRGB) and (ShadowRGB = Other.ShadowRGB);
 end;
 
 function PointCount(const Doc: TMarkerDocument): Integer;
@@ -122,6 +148,21 @@ begin
     Number(Row.Items[Start + 1], -262144, 262144));
 end;
 
+function ReadDecoration(Value: TJSONValue): TMarkerDecoration;
+var Entry: TJSONObject;
+begin
+  if Value = nil then Exit(DefaultMarkerDecoration);
+  if not (Value is TJSONObject) then raise EConvertError.Create('縁取り・影の設定形式が正しくありません。');
+  Entry := TJSONObject(Value);
+  Result.OutlineEnabled := IntegerValue(Entry.GetValue('outline'), 0, 1) = 1;
+  Result.OutlineWidth := IntegerValue(Entry.GetValue('outlineWidth'), 1, MaxOutlineWidth);
+  Result.OutlineRGB := IntegerValue(Entry.GetValue('outlineRGB'), 0, $FFFFFF);
+  Result.ShadowEnabled := IntegerValue(Entry.GetValue('shadow'), 0, 1) = 1;
+  Result.ShadowX := IntegerValue(Entry.GetValue('shadowX'), -MaxShadowOffset, MaxShadowOffset);
+  Result.ShadowY := IntegerValue(Entry.GetValue('shadowY'), -MaxShadowOffset, MaxShadowOffset);
+  Result.ShadowRGB := IntegerValue(Entry.GetValue('shadowRGB'), 0, $FFFFFF);
+end;
+
 function ReadDocument(const Text: string; Width, Height: Integer): TMarkerDocument;
 var
   JSON, TransparencyValue, ShapeValue, RotationValue: TJSONValue;
@@ -133,6 +174,7 @@ begin
   Result := Default(TMarkerDocument);
   Result.Width := Width;
   Result.Height := Height;
+  Result.Decoration := DefaultMarkerDecoration;
   if Text = '' then Exit;
   if Length(Text) > MaxMarkerJSON then raise EConvertError.Create('描画データが大きすぎます。');
   JSON := TJSONObject.ParseJSONValue(Text);
@@ -143,6 +185,7 @@ begin
       raise EConvertError.Create('対応していない描画データのバージョンです。');
     Result.Width := IntegerValue(Root.GetValue('width'), 1, 16384);
     Result.Height := IntegerValue(Root.GetValue('height'), 1, 16384);
+    Result.Decoration := ReadDecoration(Root.GetValue('decoration'));
     Strokes := RequiredArray(Root.GetValue('strokes'));
     if Strokes.Count > MaxMarkerStrokes then raise EConvertError.Create('一画の数が上限を超えています。');
     SetLength(Result.Strokes, Strokes.Count);
@@ -208,6 +251,7 @@ var
   Builder: TStringBuilder;
   Fmt: TFormatSettings;
   Stroke: TMarkerStroke;
+  Decoration: TMarkerDecoration;
   I, J: Integer;
   procedure XY(const P: TPointF);
   begin
@@ -218,7 +262,17 @@ begin
   Builder := TStringBuilder.Create;
   try
     Builder.Append('{"version":').Append(MarkerSchema).Append(',"width":').Append(Doc.Width)
-      .Append(',"height":').Append(Doc.Height).Append(',"strokes":[');
+      .Append(',"height":').Append(Doc.Height);
+    Decoration := Doc.Decoration;
+    if Decoration.Matches(Default(TMarkerDecoration)) then Decoration := DefaultMarkerDecoration;
+    if not Decoration.Matches(DefaultMarkerDecoration) then
+      Builder.Append(',"decoration":{"outline":').Append(Ord(Decoration.OutlineEnabled))
+        .Append(',"outlineWidth":').Append(Decoration.OutlineWidth)
+        .Append(',"outlineRGB":').Append(Integer(Decoration.OutlineRGB))
+        .Append(',"shadow":').Append(Ord(Decoration.ShadowEnabled))
+        .Append(',"shadowX":').Append(Decoration.ShadowX).Append(',"shadowY":').Append(Decoration.ShadowY)
+        .Append(',"shadowRGB":').Append(Integer(Decoration.ShadowRGB)).Append('}');
+    Builder.Append(',"strokes":[');
     for I := 0 to High(Doc.Strokes) do
     begin
       if I > 0 then Builder.Append(',');

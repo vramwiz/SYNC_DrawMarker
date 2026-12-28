@@ -48,11 +48,11 @@
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
         <VerInfo_MajorVer>1</VerInfo_MajorVer>
         <VerInfo_MinorVer>0</VerInfo_MinorVer>
-        <VerInfo_Release>0</VerInfo_Release>
+        <VerInfo_Release>1</VerInfo_Release>
         <VerInfo_Build>0</VerInfo_Build>
         <VerInfo_DLL>true</VerInfo_DLL>
         <VerInfo_Locale>1041</VerInfo_Locale>
-        <VerInfo_Keys>CompanyName=VRAMの魔術師;FileDescription=手描きマーカー;FileVersion=1.0.0.0;InternalName=SYNC_DrawMarker;LegalCopyright=Copyright (c) 2026 VRAMの魔術師;OriginalFilename=SYNC_DrawMarker.aux2;ProductName=SYNC_DrawMarker;ProductVersion=1.0.0</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=VRAMの魔術師;FileDescription=手描きマーカー;FileVersion=1.0.1.0;InternalName=SYNC_DrawMarker;LegalCopyright=Copyright (c) 2026 VRAMの魔術師;OriginalFilename=SYNC_DrawMarker.aux2;ProductName=SYNC_DrawMarker;ProductVersion=1.0.1</VerInfo_Keys>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_1)'!=''">
         <DCC_DebugDCUs>true</DCC_DebugDCUs>
@@ -105,13 +105,18 @@
         <DCCReference Include="Source\Plugin\Filter\DrawMarker_Capture.pas"/>
         <DCCReference Include="Source\Common\DrawMarker_Model.pas"/>
         <DCCReference Include="Source\Common\DrawMarker_Curves.pas"/>
+        <DCCReference Include="Source\Common\DrawMarker_Decorations.pas"/>
         <DCCReference Include="Source\Common\DrawMarker_Renderer.pas"/>
         <DCCReference Include="Source\Lib\HorizontalTrackBar\HorizontalTrackBarRenderer.pas"/>
         <DCCReference Include="Source\Lib\HorizontalTrackBar\HorizontalTrackBarControl.pas"/>
         <DCCReference Include="Source\Lib\ColorPicker\ColorPickerColorMath.pas"/>
         <DCCReference Include="Source\Lib\ColorPicker\ColorPickerHueBar.pas"/>
         <DCCReference Include="Source\Lib\ColorPicker\ColorPickerSVArea.pas"/>
+        <DCCReference Include="Source\Lib\SYNC_Lyrics_ToolbarButtons.pas"/>
+        <DCCReference Include="Source\Lib\SYNC_Lyrics_ContrastGuides.pas"/>
         <DCCReference Include="Source\UI\MapRakuColorCode.pas"/>
+        <DCCReference Include="Source\UI\DrawMarker_EmbeddedColorPicker.pas"/>
+        <DCCReference Include="Source\UI\DrawMarker_DecorationOverlay.pas"/>
         <DCCReference Include="Source\UI\DrawMarker_Editor.pas"/>
         <DCCReference Include="Source\Plugin\Filter\SYNC_DrawMarker_FilterPlugin.pas"/>
         <BuildConfiguration Include="Base">

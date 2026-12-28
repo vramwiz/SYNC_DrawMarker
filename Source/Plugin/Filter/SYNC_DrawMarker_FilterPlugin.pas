@@ -28,6 +28,7 @@ const
   JsonItemName = '描画データ';
   WM_CAPTURE_READY = WM_APP + 153;
   CaptureDeadline = 2500;
+  MaxWaitSeconds = 2.0;
   PSCode: AnsiString =
     'Texture2D<float4> ink: register(t0);' +
     'float4 psmain(float4 p: SV_Position): SV_Target { return ink.Load(int3(int2(p.xy),0)); }';
@@ -40,13 +41,13 @@ type
     FJSON: string;
     FDocument: TMarkerDocument;
     FPaths: TMarkerPaths;
-    FDuration, FLastTime: Double;
+    FLastTime: Double;
     FWidth, FHeight: Integer;
     FOutput: TRGBAPixels;
   public
     constructor Create;
     destructor Destroy; override;
-    procedure Render(Video: PFILTER_PROC_VIDEO; const JSON: string; Speed: Double);
+    procedure Render(Video: PFILTER_PROC_VIDEO; const JSON: string; Speed, WaitSeconds: Double);
   end;
 
   TEditorRequest = record
@@ -87,7 +88,8 @@ type
 
 var
   EditorHost: TMarkerHost;
-  SpeedTrack: TFILTER_ITEM_TRACK;
+  SpeedTrack, WaitTrack: TFILTER_ITEM_TRACK;
+  DataGroup: TFILTER_ITEM_GROUP;
   JsonItem: TFILTER_ITEM_STRING;
   EditorButton: TFILTER_ITEM_BUTTON;
   Shader: ID3DBlob;
@@ -322,12 +324,12 @@ begin
   inherited;
 end;
 
-procedure TMarkerSession.Render(Video: PFILTER_PROC_VIDEO; const JSON: string; Speed: Double);
+procedure TMarkerSession.Render(Video: PFILTER_PROC_VIDEO; const JSON: string; Speed, WaitSeconds: Double);
 const
   MarkerResource: PWideChar = 'resource:SYNC_DrawMarker';
   FormatRGBA = 28;
   BlendDraw = 2;
-var W, H: Integer; Elapsed: Double; Blend: Pointer;
+var W, H: Integer; ObjectTime, Elapsed: Double; Blend: Pointer;
 begin
   W := Video^.Object_^.Width;
   H := Video^.Object_^.Height;
@@ -335,8 +337,9 @@ begin
     not Assigned(Video^.SetImageResourceData) or not Assigned(Video^.ExecPixelshaderData) or
     not Assigned(Video^.GetBlendState) then Exit;
   if IsNan(Speed) or IsInfinite(Speed) then Speed := 100;
-  Elapsed := Video^.Object_^.Time * EnsureRange(Speed, 0.01, 4000.0) / 100;
-  if Elapsed <= 0 then Exit;
+  if IsNan(WaitSeconds) or IsInfinite(WaitSeconds) then WaitSeconds := 0;
+  ObjectTime := Video^.Object_^.Time;
+  if ObjectTime <= 0 then Exit;
   FLock.Acquire;
   try
     if JSON <> FJSON then
@@ -346,15 +349,15 @@ begin
       FLastTime := -1;
       FDocument := ReadDocument(JSON, W, H);
       FPaths := BuildPaths(FDocument);
-      FDuration := 0;
-      if Length(FPaths) > 0 then FDuration := FPaths[High(FPaths)].Start + FPaths[High(FPaths)].Duration;
     end;
     if Length(FPaths) = 0 then Exit;
-    Elapsed := Min(Elapsed, FDuration);
+    Elapsed := MarkerInkTime(FPaths, ObjectTime, EnsureRange(Speed, 0.01, 4000.0),
+      EnsureRange(WaitSeconds, 0.0, MaxWaitSeconds));
     if (Elapsed <> FLastTime) or (W <> FWidth) or (H <> FHeight) then
     begin
       FOutput := nil;
-      FOutput := FRenderer.Render(FPaths, FDocument.Width, FDocument.Height, W, H, Elapsed);
+      FOutput := FRenderer.Render(FPaths, FDocument.Width, FDocument.Height, W, H, Elapsed,
+        FDocument.Decoration);
       FWidth := W;
       FHeight := H;
       FLastTime := Elapsed;
@@ -381,7 +384,7 @@ begin
   end;
   try
     if Video^.UserData <> nil then
-      TMarkerSession(Video^.UserData).Render(Video, string(JsonItem.Value), SpeedTrack.Value);
+      TMarkerSession(Video^.UserData).Render(Video, string(JsonItem.Value), SpeedTrack.Value, WaitTrack.Value);
   except
     on E: Exception do OutputDebugString(PChar('SYNC_DrawMarker video: ' + E.Message));
   end;
@@ -433,8 +436,10 @@ begin
   EditorHost.FOwnerWindow := HWND(EditorHost.FHandle^.GetHostAppWindow());
   SetupPluginTable(FILTER_FLAG_VIDEO or FILTER_FLAG_FILTER or FILTER_FLAG_USERDATA,
     PluginName, 'SYNC', PluginInfo, RenderMarker, nil);
-  AddTrack(SpeedTrack, '描画速度', 100, 0.01, 4000, 0.01);
   AddButton(EditorButton, '描画を編集', ClickEditor);
+  AddTrack(SpeedTrack, '描画速度', 100, 0.01, 4000, 0.01);
+  AddTrack(WaitTrack, '待ち時間', 0, 0, MaxWaitSeconds, 0.1);
+  AddGroup(DataGroup, '保存データ', 0);
   AddString(JsonItem, JsonItemName, '');
   FilterTable := GetPluginTable;
   FilterTable^.Func_Create := CreateMarker;
